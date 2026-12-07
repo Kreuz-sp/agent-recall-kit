@@ -1,4 +1,9 @@
-# HTTP 接口（0.1.0）
+# HTTP 接口（0.2.0，schema_version=1.0）
+
+0.2.0 查询结果新增 `intent`、`recall` 和 `confirmation`。`recall.usable_as_clues`
+表示资料可作回忆线索，`confirmation.single_answer_ready` 表示能否确认单一答案；两者
+不能混用。缺项、冲突和源文件版本限制仍有效。health 新增 `last_refreshed_at` 和
+`last_refresh_revision`，表示最近成功刷新，不随 pin/feedback 等图编辑冒充更新。
 
 服务只监听 `127.0.0.1`。除静态页面外，所有接口都需要
 `Authorization: Bearer <access-token.txt>`。响应统一 `application/json; charset=utf-8`。

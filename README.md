@@ -132,7 +132,7 @@ A pinned memory has weight 1. Unpinning returns it to its original timeline rath
 
 ## Quick Start
 
-This is the **0.1.0 preview release**. Windows 11, Python 3.12/3.13, and Edge have been tested. Linux and macOS have not yet been validated.
+This is the **0.2.0 preview release**. See the [release notes](docs/RELEASE-0.2.0.md) for retrieval fixes, the optional Codex supplier, and upgrade steps. Earlier Windows 11 / Python 3.12 and 3.13 / Edge checks are retained; the 0.2.0 package tests run on Windows with Python 3.13. Linux and macOS have not yet been validated.
 
 Run in PowerShell:
 
@@ -200,7 +200,7 @@ Arguments: --config <data-directory>/agent-recall-kit.json --service http://127.
 | `memory_health` | Check connectivity and service status |
 | `memory_feedback` | Explicitly report usefulness and write activation metadata |
 
-See [MCP setup](adapters/mcp/README.md) for JSON configuration. Connectivity and reading have been tested in DSH, Codex, and Cherry Studio; verify your specific host version and model. The model or host decides when to call tools. This release does not include automatic per-turn memory injection.
+See [MCP setup](adapters/mcp/README.md) for JSON configuration. Connectivity and reading have been tested in DSH, Codex, and Cherry Studio; verify your specific host version and model. The model or host decides when to call MCP tools. For opt-in, event-driven evidence supply in Codex, see [Codex hook setup](adapters/codex/README.md); it requires explicit configuration and host trust.
 
 ## Your Data Stays Under Your Control
 

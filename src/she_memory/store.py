@@ -8,6 +8,18 @@ from pathlib import Path
 from .common import MemoryErrorCode, atomic_json, digest, now, read_json
 
 
+def last_refresh_info(data):
+    """返回最后一次成功 refresh 的 (at, revision)；兼容无显式字段的旧快照。"""
+    at = data.get('last_refreshed_at')
+    rev = data.get('last_refresh_revision')
+    if at is not None and rev is not None:
+        return at, rev
+    for event in reversed(data.get('events') or []):
+        if event.get('operation') == 'refresh':
+            return event.get('at'), event.get('revision')
+    return None, None
+
+
 class Store:
     def __init__(self, root):
         self.root = Path(root)
@@ -62,10 +74,14 @@ class Store:
 
     def publish(self, data, operation):
         old = self.read()
+        ts = now()
         data['revision'] = old['revision'] + 1
-        data['updated_at'] = now()
-        event = {'revision': data['revision'], 'operation': operation, 'at': now()}
+        data['updated_at'] = ts
+        event = {'revision': data['revision'], 'operation': operation, 'at': ts}
         data['events'] = old['events'] + [event]
+        if operation == 'refresh':
+            data['last_refreshed_at'] = ts
+            data['last_refresh_revision'] = data['revision']
         atomic_json(self.root / 'snapshots' / f"{data['revision']}.json", data)
         atomic_json(self.root / 'CURRENT.json', {'revision': data['revision'], 'hash': digest(data)})
         # Events live inside the published snapshot. JSONL is a convenience mirror.

@@ -133,7 +133,7 @@ w(t) = 0.35 + 0.65 × 2^(−t/90)
 
 ## 快速开始
 
-当前版本为 **0.1.0 预览版**。已验证 Windows 11、Python 3.12/3.13 和 Edge；Linux/macOS 尚未验证。
+当前版本为 **0.2.0 预览版**。检索修复、可选 Codex 自动供给和升级步骤见[发行说明](docs/RELEASE-0.2.0.md)。保留此前 Windows 11、Python 3.12/3.13 和 Edge 的验证范围；本次 0.2.0 包测试使用 Windows / Python 3.13。Linux/macOS 尚未验证。
 
 在 PowerShell 中运行：
 
@@ -199,7 +199,7 @@ Agent / MCP 宿主 → stdio 桥 → 本地记忆服务 → 资料库与关系�
 | `memory_health` | 检查连接和服务状态 |
 | `memory_feedback` | 明确反馈某条记忆是否有帮助，写入激活元数据 |
 
-完整 JSON 配置见 [MCP 接入说明](adapters/mcp/README.md)。接入与读取已在 DSH、Codex、Cherry Studio 中验证，具体宿主版本和模型需按配置确认。接通 MCP 后由模型或宿主决定何时调用；本版本不附带每轮自动供给。
+完整 JSON 配置见 [MCP 接入说明](adapters/mcp/README.md)。接入与读取已在 DSH、Codex、Cherry Studio 中验证，具体宿主版本和模型需按配置确认。接通 MCP 后由模型或宿主决定何时调用；可选的事件驱动供给见 [Codex 钩子接入](adapters/codex/README.md)，需要显式配置和宿主信任。
 
 ## 数据由你保管
 

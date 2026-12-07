@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-recall-kit"
-version = "0.1.0"
+version = "0.2.0"
 description = "Local, traceable memory service: source-of-truth library, graph navigation, review workflow, MCP bridge."
 readme = "README.md"
 requires-python = ">=3.12"
@@ -31,6 +31,7 @@ agent-recall-kit-ctl = "she_memory.tools.memctl:main"
 agent-recall-kit-doctor = "she_memory.tools.doctor:main"
 agent-recall-kit-backup = "she_memory.tools.backup:main"
 agent-recall-kit-mcp = "she_memory.tools.mcp_stdio:main"
+agent-recall-kit-supply = "she_memory.tools.codex_supply:main"
 
 [tool.setuptools]
 package-dir = {"" = "src"}

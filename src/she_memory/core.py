@@ -11,9 +11,11 @@ from .activation import (ActivationError, activation_entry, activation_map, bypa
                           order_with_activation, parse_iso, policy_from, resolve, utcnow)
 from .profile import load_profile
 from .query_pipeline import (build_adjacency, classify, graph_paths, load_roles,
-                             needs_more_evidence, normalize, rank, registered_units, route)
+    needs_more_evidence, normalize, rank, registered_units, route, infer_intent,
+    summarize_recall_and_confirmation, has_incremental_evidence_conflict)
+
 from .readers import fetch, scan
-from .store import Store
+from .store import Store, last_refresh_info
 
 
 def file_digest(path):
@@ -46,7 +48,9 @@ class Brain:
     def health(self):
         data = self.store.read()
         activation = ensure_state(data)
-        return {'schema_version': '1.0', 'version': '0.1.0', 'mode': self.config['mode'],
+        refreshed_at, refreshed_rev = last_refresh_info(data)
+        return {'schema_version': '1.0', 'version': '0.2.0', 'mode': self.config['mode'],
+                'last_refreshed_at': refreshed_at, 'last_refresh_revision': refreshed_rev,
                 'revision': data['revision'], 'nodes': len(data['nodes']), 'edges': len(data['edges']),
                 'coverage': {k: v for k, v in data['coverage'].items() if k != 'files'},
                 'profile': self.profile.summary(),
@@ -427,30 +431,53 @@ class Brain:
             raise MemoryErrorCode('invalid_query')
         data = self.store.read()
         qid = uuid.uuid4().hex
+        refreshed_at, refreshed_rev = last_refresh_info(data)
+        index_meta = {
+            'graph_revision': data['revision'],
+            'last_refreshed_at': refreshed_at,
+            'last_refresh_revision': refreshed_rev,
+            'note': (f'索引基于 {refreshed_at}（r{refreshed_rev}）的最近一次成功刷新；查询时不扫描未收录的磁盘改动'
+                     if refreshed_at else '索引尚未完成首次刷新'),
+        }
         result = {'schema_version': '1.0', 'query_id': qid, 'graph_revision': data['revision'],
+                  'index_meta': index_meta,
                   'status': 'no_match', 'items': [], 'missing': [], 'conflicts': [],
                   'retrieval_mode': 'graph', 'coverage': {'partial': bool(data['coverage'].get('errors'))},
                   'budget': {'expanded_edges': 0, 'exhausted': False}, 'warnings': []}
         if not data['revision']:
+            norm = normalize(text, self.profile)
+            intent = infer_intent(norm)
+            result['intent'] = intent
             result['status'] = 'unavailable'
             result['missing'] = ['graph_not_built']
+            result['recall'], result['confirmation'] = summarize_recall_and_confirmation(
+                result['status'], intent, result['items'], result['missing'], result['conflicts'], stale=False
+            )
+            self.traces[qid] = {
+                'query_id': qid, 'branch': 'unavailable', 'intent': intent,
+                'focus_applied': False, 'focus_ignored': False,
+                'reason': 'graph_not_built', 'paths': [],
+                'status': result['status'], 'recall': result['recall'],
+                'confirmation': result['confirmation'], 'budget': result['budget'],
+            }
+            while len(self.traces) > 100:
+                self.traces.popitem(last=False)
             return result
 
         norm = normalize(text, self.profile)
         focus_terms = (context or {}).get("focus_terms") or []
         branch = route(norm, has_focus=bool(focus_terms))
-        intent = ('procedure' if norm['procedure'] else ('history' if norm['history'] else
-                  ('current_fact' if norm['fact'] else 'evidence_lookup')))
+        focus_applied = (branch == 'focus')
+        focus_ignored = bool(focus_terms) and not focus_applied
+        intent = infer_intent(norm)
         result['intent'] = intent
 
         # ① 目录类：沿用 navigation 状态，不参与打分
         if branch == 'navigation':
             # 导航要带计数与分类，不能只回一个文件名
-            hints = self.profile.get('hints') or {}
-            want_threads = bool(re.search(hints.get('threads', '待办|悬着|没做完|进展'), text))
+            want_threads = bool(re.search((self.profile.get('hints') or {}).get('threads', '待办|悬着|没做完|进展'), text))
             nav_cfg = self.profile.get('navigation') or {}
-            target = (nav_cfg.get('threads_file', 'open-threads.md') if want_threads
-                      else nav_cfg.get('promises_file', 'promises.md'))
+            target = nav_cfg.get('threads_file', 'open-threads.md') if want_threads else nav_cfg.get('promises_file', 'promises.md')
             kind = 'threads' if want_threads else 'promises'
             lines = []
             try:
@@ -467,12 +494,18 @@ class Brain:
                                 'text': '', 'conditions': [], 'temporal_scope': {}, 'maturity': None,
                                 'citation': {'path': target, 'locator': kind, 'lines': [1, 1]},
                                 'path': {'node_ids': [], 'edges': []}}]
-            self.traces[qid] = {'query_id': qid, 'branch': branch, 'target': target, 'kind': kind,
+            result['recall'], result['confirmation'] = summarize_recall_and_confirmation(
+                result['status'], intent, result['items'], result['missing'], result['conflicts'], stale=False
+            )
+            self.traces[qid] = {'query_id': qid, 'branch': branch, 'intent': intent,
+                                'focus_applied': focus_applied, 'focus_ignored': focus_ignored,
+                                'target': target, 'kind': kind,
                                 'count': count, 'reason': 'category_request', 'paths': [target],
+                                'recall': result['recall'], 'confirmation': result['confirmation'],
                                 'budget': result['budget']}
             return result
 
-        # ①' 有焦点：把上一层传来的焦点词并入本次查询词（焦点分支是可达的）
+        # ①' 有焦点：把上一层传来的焦点词并入本次查询词（仅当 route 判定本轮确实依赖上下文）
         if branch == 'focus':
             merged = set(norm['words'])
             for term in focus_terms:
@@ -485,7 +518,13 @@ class Brain:
         if branch == 'ambiguous':
             result['status'] = 'ambiguous'
             result['missing'] = ['no_context']
-            self.traces[qid] = {'query_id': qid, 'branch': branch, 'reason': 'reference_without_focus',
+            result['recall'], result['confirmation'] = summarize_recall_and_confirmation(
+                result['status'], intent, result['items'], result['missing'], result['conflicts'], stale=False
+            )
+            self.traces[qid] = {'query_id': qid, 'branch': branch, 'intent': intent,
+                                'focus_applied': focus_applied, 'focus_ignored': focus_ignored,
+                                'reason': 'reference_without_focus',
+                                'recall': result['recall'], 'confirmation': result['confirmation'],
                                 'paths': [], 'budget': result['budget']}
             return result
 
@@ -549,7 +588,13 @@ class Brain:
             for w in (norm['words'] & tokens(u['search_text'])):
                 df[w] = df.get(w, 0) + 1
 
-        base_status, chosen, rivals = classify(ranked, norm, df, len(usable), graph_ok=(graph_only | explicit_ids), allow_common=(branch == 'focus' or bool(norm['objects'])), profile=self.profile)
+        limit = max(1, min(5, max_items))
+        base_status, chosen, rivals, merge_meta = classify(
+            ranked, norm, df, len(usable),
+            graph_ok=(graph_only | explicit_ids),
+            allow_common=(branch == 'focus' or bool(norm['objects'])),
+            text=text, max_items=limit, return_meta=True, profile=self.profile,
+        )
         result['budget']['expanded_edges'] = expanded
         # 衰减层：只在同一相关度层级内重排；状态与 rivals 仍用衰减前的结果——
         # 年龄不许把问题变成 no_match，也不许拿来消解歧义。
@@ -557,17 +602,24 @@ class Brain:
             ranked, by_units, data, self.now(), self.activation_policy, norm, text)
         result['activation'] = activation_explain
 
+
+
         # ── 统一口径：先选定最终输出集合，再对**这个集合**核验、定型、返回 ──
+        merged_active = bool(merge_meta and merge_meta.get('merged'))
+        thread_skipped_for_limit = False
+        thread_conflict_reason = None
         if base_status == 'no_match':
             picked = []
+        elif merged_active:
+            # 仅保留已核实兼容的合并必需证据（及容量内且与合并证据相容的可选待办行），不再补入未验材料
+            picked = list(chosen)
         else:
-            picked = [row[1] for row in ordered[:max(1, min(5, max_items))]]
-        # ── 同一对象的多来源合并（在核验之前并入 picked，走同一套核验与定型）──
+            picked = [row[1] for row in ordered[:limit]]
         nav_cfg = self.profile.get('navigation') or {}
         threads_file = nav_cfg.get('threads_file', 'open-threads.md')
+        # ── 同一对象的多来源合并（在核验之前并入 picked，走同一套核验与定型）──
         if picked and norm['objects'] and not any(i['path'] == threads_file for i in picked):
-            alias_words = [w for oid, pat, words in self.profile.objects()
-                           if oid in norm['objects'] for w in words]
+            alias_words = [w for oid, pat, words in self.profile.objects() if oid in norm['objects'] for w in words]
             thread_path = Path(self.config['memory_root']) / threads_file
             try:
                 thread_lines = thread_path.read_text(encoding='utf-8').splitlines()
@@ -579,14 +631,26 @@ class Brain:
                     continue
                 cells = [c.strip() for c in line.strip().strip('|').split('|')]
                 name_cell = cells[0] if cells else ''
-                # 只匹配事项名那一列，避免正文里偶然出现同一个词就当成同一件事
+                # 只匹配事项名那一列，避免正文里偶然出现「屏幕」就当成同一件事
                 if any(w in name_cell for w in alias_words):
-                    picked.append({
-                        'id': 'thread:%s:%d' % (threads_file, idx),
-                        'path': threads_file, 'line': idx, 'end_line': idx,
-                        'locator': 'thread_row', 'kind': 'thread_row',
-                        'authority_kind': 'task_list', 'body': line.strip(),
-                        'search_text': line.strip(), 'source_version': thread_version})
+                    if merged_active and len(picked) >= limit:
+                        # 新增合并路径严格遵守 max_items 预算，不因可选待办行超限，也不截掉必需合并证据
+                        thread_skipped_for_limit = True
+                    else:
+                        thread_unit = {
+                            'id': 'thread:%s:%d' % (threads_file, idx),
+                            'path': threads_file, 'line': idx, 'end_line': idx,
+                            'locator': 'thread_row', 'kind': 'thread_row',
+                            'authority_kind': 'task_list', 'body': line.strip(),
+                            'search_text': line.strip(), 'source_version': thread_version}
+                        if merged_active:
+                            # 增量核验待办行实际提出的断言与已核实 chosen 的兼容性（不重审 chosen 内部，不把缺失当否定）
+                            conflict_code = has_incremental_evidence_conflict(list(chosen), thread_unit, norm)
+                            if conflict_code:
+                                thread_conflict_reason = conflict_code
+                                base_status = 'ambiguous'
+                                rivals = [thread_unit]
+                        picked.append(thread_unit)
                     break
 
         # ① 核验这个集合里的每一项
@@ -599,12 +663,12 @@ class Brain:
             if current != unit['source_version']:
                 stale.append(unit['path'])
 
-        # ② 证据充分性也基于同一集合的首项
-        codes = needs_more_evidence(norm, picked[0], self.profile) if picked else []
+        # ② 证据充分性也基于同一集合（method_steps 跨非 thread_row 实质材料识别真实解法）
+        codes = needs_more_evidence(norm, picked[0], self.profile, units=picked) if picked else []
         # 目标字段：只要这一批里有一条落在该字段上，就不算缺（首选可能是"备注"行）
         if "target_field_not_matched" in codes and norm.get("target"):
             pat = self.profile.target_locator(norm["target"])
-            if pat and any(re.search(pat, (u.get("locator") or "")) for u in picked):
+            if pat and any(__import__("re").search(pat, (u.get("locator") or "")) for u in picked):
                 codes = [c for c in codes if c != "target_field_not_matched"]
 
         # ③ 汇总状态：核验失败 > 缺证据 > 候选不确定 > 正常
@@ -635,8 +699,7 @@ class Brain:
                 'text': unit['body'], 'conditions': [], 'temporal_scope': {}, 'maturity': None,
                 'citation': {'path': unit['path'], 'locator': unit['locator'],
                              'lines': [unit['line'], unit['end_line']]},
-                'path': {'node_ids': node_ids, 'edges': edge_ids},
-                'activation': act_summary})
+                'path': {'node_ids': node_ids, 'edges': edge_ids}, 'activation': act_summary})
         # 只有真的经过边才算图检索；否则老实标成词面兜底
         result['retrieval_mode'] = 'graph' if any(i['path']['edges'] for i in result['items']) else 'lexical_fallback'
         if rivals:
@@ -650,13 +713,41 @@ class Brain:
                 pat = self.profile.target_locator(norm['target'])
             if pat and picked and not any(re.search(pat, (u.get('locator') or '')) for u in picked):
                 result['missing'].append('target_field_not_matched')
+        result['recall'], result['confirmation'] = summarize_recall_and_confirmation(
+            result['status'], intent, result['items'], result['missing'], result['conflicts'], stale=bool(stale)
+        )
         trace = {'query_id': qid, 'branch': branch, 'intent': intent,
+                 'focus_applied': focus_applied, 'focus_ignored': focus_ignored,
                  'normalized': {'objects': norm['objects'], 'target': norm['target'],
-                 'device': norm['device'], 'history': norm['history']},
+                 'device': norm['device'], 'history': norm['history'],
+                 'origin': norm.get('origin', False),
+                 'resource_location': norm.get('resource_location', False),
+                 'needs_focus': norm.get('needs_focus', False)},
                  'candidates': len(ranked), 'top_score': round(ranked[0][0], 2) if ranked else 0,
                  'expanded_edges': expanded, 'retrieval_mode': result['retrieval_mode'],
                  'paths': [i['path'] for i in result['items']], 'rivals': len(rivals),
-                 'status': result['status'], 'budget': result['budget']}
+                 'status': result['status'], 'recall': result['recall'],
+                 'confirmation': result['confirmation'], 'budget': result['budget']}
+        if merge_meta is not None:
+            if merge_meta.get('merged') and not thread_conflict_reason:
+                returned_ids = {i['memory_id'] for i in result['items']}
+                adopted = [u for u in merge_meta.get('units', []) if u['memory_id'] in returned_ids]
+                trace['complementary_merged'] = {
+                    'merged': True,
+                    'basis': merge_meta.get('basis'),
+                    'units': adopted,
+                    'final_status': result['status'],
+                }
+                if thread_skipped_for_limit:
+                    trace['complementary_merged']['thread_row_skipped'] = 'max_items_reached'
+            elif thread_conflict_reason:
+                trace['complementary_merged'] = {
+                    'merged': False,
+                    'skip_reason': 'thread_row_' + thread_conflict_reason,
+                    'final_status': result['status'],
+                }
+            else:
+                trace['complementary_merged'] = dict(merge_meta)
         self.traces[qid] = trace
         while len(self.traces) > 100:
             self.traces.popitem(last=False)
